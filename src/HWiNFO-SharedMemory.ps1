@@ -27,6 +27,8 @@ $ErrorActionPreference = 'Stop'
 # This script runs as administrator from Task Scheduler. Do not trust anything a normal (non-admin) program
 # of the same user can change: the module search path, TEMP and the ProgramFiles variable.
 $env:PSModulePath = "$PSHOME\Modules"
+# .NET profiler variables would load a DLL into programs started from here (winget, HWiNFO)
+Get-ChildItem env: | Where-Object Name -match '^(COR_|CORECLR_|COMPLUS_)' | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $ProgramFilesDir  = [Environment]::GetFolderPath('ProgramFiles')
 
 $TaskName   = 'HWiNFO Shared Memory Renew'
@@ -296,9 +298,14 @@ function Register-ToolTask([string]$Name, [string]$Arguments, $Triggers, [int]$M
     # The tasks run a copy in Program Files, which other programs can't edit without admin rights.
     $target = Join-Path $InstallDir 'HWiNFO-SharedMemory.ps1'
     if ($PSCommandPath -ne $target) { Copy-Item $PSCommandPath $target -Force }
-    # conhost --headless keeps a console window from flashing up.
-    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument (
-        "--headless `"$PSHOME\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$target`" $Arguments".TrimEnd())
+    # conhost --headless keeps a console window from flashing up. cmd /d skips AutoRun commands, then clears the
+    # .NET profiler variables a normal program could set for this user to load its own DLL into the elevated
+    # PowerShell. They must be gone before PowerShell starts, so this can't be done inside the script.
+    $sys = [Environment]::SystemDirectory
+    $clean = 'set COR_ENABLE_PROFILING=&set COR_PROFILER=&set COR_PROFILER_PATH=&set COR_PROFILER_PATH_32=' +
+             '&set COR_PROFILER_PATH_64=&set COMPLUS_ProfAPI_ProfilerCompatibilitySetting=&set COMPLUS_Version='
+    $ps = "`"$sys\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$target`" $Arguments".TrimEnd()
+    $action = New-ScheduledTaskAction -Execute "$sys\conhost.exe" -Argument "--headless `"$sys\cmd.exe`" /d /s /c `"$clean&$ps`""
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes $Minutes)
     $principal = New-ScheduledTaskPrincipal -UserId $UserName -LogonType Interactive -RunLevel Highest
