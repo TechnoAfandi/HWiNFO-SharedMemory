@@ -24,11 +24,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# This script runs as administrator from Task Scheduler. Do not trust anything a normal (non-admin) program
+# of the same user can change: the module search path, TEMP and the ProgramFiles variable.
+$env:PSModulePath = "$PSHOME\Modules"
+$ProgramFilesDir  = [Environment]::GetFolderPath('ProgramFiles')
+
 $TaskName   = 'HWiNFO Shared Memory Renew'
 $UpdateTaskName = 'HWiNFO Auto Update'
 $PackageId  = 'REALiX.HWiNFO'
-$HwExe      = Join-Path $env:ProgramFiles 'HWiNFO64\HWiNFO64.EXE'
-$InstallDir = Join-Path $env:ProgramFiles 'HWiNFO-SharedMemory'
+$HwExe      = Join-Path $ProgramFilesDir 'HWiNFO64\HWiNFO64.EXE'
+$InstallDir = Join-Path $ProgramFilesDir 'HWiNFO-SharedMemory'
 $LogFile    = Join-Path $InstallDir 'renew.log'
 
 # HWiNFO control IDs (checked against v8.70)
@@ -71,6 +76,10 @@ function Wait-For([scriptblock]$Condition, [int]$Seconds, [string]$What) {
 
 function Initialize-Native {
     if ('HwUi' -as [type]) { return }
+    # Add-Type compiles in TEMP. Use a folder only administrators can write to, not the user's TEMP.
+    $tmp = Join-Path $InstallDir 'tmp'
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    $env:TEMP = $tmp; $env:TMP = $tmp
     Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -171,13 +180,25 @@ function Stop-HWiNFO($Process) {
     if (-not $Process.WaitForExit(15000)) { throw 'HWiNFO did not close. Close it yourself and try again.' }
 }
 
-function Start-HWiNFO([string]$exe) {
-    # Prefer HWiNFO's own Auto Start task, so it runs exactly as it does at sign-in.
-    if (Get-ScheduledTask -TaskName 'HWiNFO' -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName 'HWiNFO' }
-    else { Start-Process $exe -WorkingDirectory (Split-Path $exe) }
+function Test-HWiNFOSigned {
+    $sign = Get-AuthenticodeSignature $HwExe
+    $sign.Status -eq 'Valid' -and $sign.SignerCertificate.Subject -like '*REALiX*'
 }
 
-function Get-HWiNFO { Get-Process HWiNFO64 -ErrorAction SilentlyContinue | Select-Object -First 1 }
+# Always the installed copy in Program Files, never a path reported by a running process.
+function Start-HWiNFO {
+    if (-not (Test-HWiNFOSigned)) { throw 'HWiNFO64.EXE is not signed by REALiX, so it was not started.' }
+    # Prefer HWiNFO's own Auto Start task, so it runs exactly as it does at sign-in.
+    if (Get-ScheduledTask -TaskName 'HWiNFO' -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName 'HWiNFO' }
+    else { Start-Process $HwExe -WorkingDirectory (Split-Path $HwExe) }
+}
+
+# Only the HWiNFO64 installed in Program Files counts. Another program with the same name is ignored.
+function Get-HWiNFO {
+    Get-Process HWiNFO64 -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and [IO.Path]::GetFullPath($_.Path) -ieq $HwExe } |
+        Select-Object -First 1
+}
 
 function Invoke-Renew {
     Initialize-Native
@@ -212,9 +233,8 @@ function Invoke-Renew {
     if ($active) { Write-Log 'OK: shared memory renewed.'; return }
 
     # HWiNFO only starts sharing live if the option was on when it launched.
-    $exe = $proc.Path
     Stop-HWiNFO $proc
-    Start-HWiNFO $exe
+    Start-HWiNFO
     [void](Wait-For { Test-SharedMemory } 60 'shared memory to start after restarting HWiNFO')
     Write-Log 'OK: shared memory enabled (HWiNFO was restarted).'
 }
@@ -254,9 +274,8 @@ function Invoke-Update {
         if ($LASTEXITCODE -ne 0) { throw ('The HWiNFO installation failed (winget 0x{0:X8}).' -f $LASTEXITCODE) }
     } finally {
         if (-not (Test-Path $ini) -and (Test-Path $iniBackup)) { Copy-Item $iniBackup $ini }
-        $sign = Get-AuthenticodeSignature $HwExe
-        $trusted = $sign.Status -eq 'Valid' -and $sign.SignerCertificate.Subject -like '*REALiX*'
-        if ($proc -and $trusted -and -not (Get-HWiNFO)) { Start-HWiNFO $HwExe }
+        $trusted = Test-HWiNFOSigned
+        if ($proc -and $trusted -and -not (Get-HWiNFO)) { Start-HWiNFO }
     }
     if (-not $trusted) { throw 'HWiNFO64.EXE is not signed by REALiX, so it was not started.' }
     Write-Log "OK: HWiNFO installed ($before -> $(Get-HWiNFOVersion))."
