@@ -32,13 +32,19 @@ Get-ChildItem env: | Where-Object Name -match '^(COR|COMPLUS_|DOTNET_|APPDOMAIN_
     ForEach-Object { Remove-Item "env:$($_.Name)" }
 
 # Arguments for cmd.exe that start Windows PowerShell with a clean .NET environment. A normal program of this
-# user can set COR_PROFILER, COMPLUS_*, DOTNET_* or APPDOMAIN_MANAGER_* to load its own DLL into the elevated
-# PowerShell; that happens before the first line of a script runs, so cmd clears them (by prefix) first.
-# /d skips the AutoRun commands in the registry.
+# user can set variables that make the .NET runtime load its own DLL into the elevated PowerShell, before the
+# first line of a script runs, so cmd clears them first. Only the built-in SET is used: no nested cmd (which
+# would run AutoRun commands and follow ComSpec) and no percent signs. /d skips the AutoRun commands.
+$LoaderVars = 'COR_ENABLE_PROFILING', 'COR_PROFILER', 'COR_PROFILER_PATH', 'COR_PROFILER_PATH_32', 'COR_PROFILER_PATH_64',
+    'CORECLR_ENABLE_PROFILING', 'CORECLR_PROFILER', 'CORECLR_PROFILER_PATH', 'CORECLR_PROFILER_PATH_32',
+    'CORECLR_PROFILER_PATH_64', 'COMPLUS_ProfAPI_ProfilerCompatibilitySetting', 'COMPLUS_Version',
+    'COMPLUS_DefaultVersion', 'COMPLUS_InstallRoot', 'COMPLUS_AltJit', 'COMPLUS_AltJitName', 'COMPLUS_AltJitNgen',
+    'COMPLUS_JitName', 'DOTNET_JitName', 'DOTNET_AltJitName', 'DOTNET_STARTUP_HOOKS', 'DOTNET_ADDITIONAL_DEPS',
+    'DOTNET_SHARED_STORE', 'APPDOMAIN_MANAGER_ASM', 'APPDOMAIN_MANAGER_TYPE', 'DEVPATH'
 function Get-CleanLaunch([string]$PsArgs) {
+    if ($PsArgs.Contains('%')) { throw 'This tool cannot run from a folder whose path contains a % sign.' }
     $sys = [Environment]::SystemDirectory
-    $wipe = ('COR', 'COMPLUS_', 'DOTNET_', 'APPDOMAIN_MANAGER', 'DEVPATH' | ForEach-Object {
-        "(for /f `"delims==`" %v in ('set $_ 2^>nul') do @set `"%v=`")" }) -join '&'
+    $wipe = (@("set `"ComSpec=$sys\cmd.exe`"") + ($LoaderVars | ForEach-Object { "set `"$_=`"" })) -join '&'
     "/d /s /c `"$wipe&`"$sys\WindowsPowerShell\v1.0\powershell.exe`" $PsArgs`""
 }
 $ProgramFilesDir  = [Environment]::GetFolderPath('ProgramFiles')
